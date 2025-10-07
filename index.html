@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bull Signals — Panel</title>
+  <style>
+    :root { --bg:#0b0f14; --card:#121822; --muted:#94a3b8; --txt:#e6edf3; --acc:#22c55e; --warn:#f59e0b; --err:#ef4444; --line:#1f2937; }
+    *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 system-ui,Segoe UI,Roboto,Ubuntu}
+    .wrap{max-width:1100px;margin:24px auto;padding:0 16px}
+    .grid{display:grid;gap:16px}
+    .g-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+    h1{font-size:24px;margin:0 0 8px} h2{font-size:16px;margin:0 0 10px;color:#cbd5e1}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    input,button,select,textarea{background:#0f1623;border:1px solid var(--line);color:var(--txt);padding:10px 12px;border-radius:10px}
+    button{cursor:pointer} button.primary{background:#0b2a17;border-color:#164e28} button.primary:hover{background:#0d351f}
+    .pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);padding:6px 10px;border-radius:999px;color:var(--muted)}
+    .ok{color:var(--acc)} .bad{color:var(--err)} .warn{color:var(--warn)}
+    table{width:100%;border-collapse:collapse} th,td{padding:8px 10px;border-bottom:1px solid var(--line)}
+    th{color:#9fb1c7;text-align:left;font-weight:600}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .muted{color:var(--muted)} .right{text-align:right}
+    .small{font-size:12px}
+    .badge{padding:2px 8px;border-radius:8px;background:#0f1b2a;border:1px solid #1f2d40}
+    .footer{margin-top:8px;color:var(--muted);font-size:12px}
+    .split{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+    @media (max-width:900px){.g-3{grid-template-columns:1fr}.split{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>🐂 Bull Signals — Panel</h1>
+    <div class="row">
+      <span class="pill">Backend: <span id="backendUrl" class="mono muted"></span></span>
+      <span class="pill">Estado: <strong id="healthStatus" class="ok">—</strong></span>
+      <span class="pill">Precio: <span id="lastPrice" class="mono">—</span></span>
+      <span class="pill">THR: <span id="thr" class="mono">—</span></span>
+    </div>
+
+    <div class="grid g-3" style="margin-top:16px">
+      <div class="card">
+        <h2>Nueva señal</h2>
+        <div class="row">
+          <label>Apalancamiento</label>
+          <input id="lev" type="number" min="1" max="125" step="1" value="20" style="width:110px">
+          <button id="btnAsk" class="primary">⚡ Pedir señal</button>
+        </div>
+        <div id="askResult" class="footer mono small muted" style="margin-top:10px">—</div>
+      </div>
+
+      <div class="card">
+        <h2>Refrescar datos</h2>
+        <div class="row">
+          <button id="btnRefresh">🔄 Actualizar panel</button>
+          <span class="muted small">Auto: cada 30 s</span>
+        </div>
+        <div style="margin-top:12px">
+          <div class="muted small">Features actuales</div>
+          <pre id="featuresBox" class="mono small" style="white-space:pre-wrap;margin:6px 0 0"></pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Ayuda rápida</h2>
+        <div class="small muted">
+          <p>• <b>Señales abiertas</b>: se cierran solas cuando el precio toca TP/SL (se revisa cada 60 s en el backend).</p>
+          <p>• <b>THR</b> (umbral): definido en el backend. Si la probabilidad &lt; THR → “NO-TRADE”.</p>
+          <p>• Las listas se actualizan solas cada 30 s o con el botón “Actualizar”.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="split" style="margin-top:16px">
+      <div class="card">
+        <h2>Señales abiertas</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Hora</th><th>Prob.</th><th>Entrada</th><th>TP</th><th>SL</th><th>Lev</th>
+            </tr>
+          </thead>
+          <tbody id="openTbody"><tr><td colspan="6" class="muted">—</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Señales cerradas (últimas)</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Hora</th><th>Prob.</th><th>Entrada</th><th>Salida</th><th>Razón</th><th>Lev</th>
+            </tr>
+          </thead>
+          <tbody id="closedTbody"><tr><td colspan="6" class="muted">—</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="footer">© Bull Signals — funciona con Render + Firebase + KuCoin (público) + HF Space</div>
+  </div>
+
+  <script>
+    // === CONFIG ===
+    const BASE_URL = "https://bull-signals.onrender.com"; // <-- tu backend de Render
+    // =============
+
+    const el = (id) => document.getElementById(id);
+    el("backendUrl").textContent = BASE_URL;
+
+    async function getJSON(url, opts={}) {
+      const r = await fetch(url, opts);
+      if (!r.ok) throw new Error(r.status + " " + url);
+      return r.json();
+    }
+
+    function fmtTime(iso) {
+      try { return new Date(iso).toLocaleString(); } catch { return iso || "—"; }
+    }
+    function fmtNum(n, d=2) {
+      const num = Number(n); if (!isFinite(num)) return "—";
+      return num.toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
+    }
+
+    async function refreshHealth() {
+      try {
+        const h = await getJSON(`${BASE_URL}/health`);
+        el("healthStatus").textContent = h.status;
+        el("healthStatus").className = h.status === "ok" ? "ok" : "warn";
+        el("lastPrice").textContent = fmtNum(h.price, 2);
+        el("thr").textContent = h.threshold ?? "—";
+      } catch(e){ 
+        el("healthStatus").textContent = "error";
+        el("healthStatus").className = "bad";
+      }
+    }
+
+    async function refreshFeatures() {
+      try {
+        const f = await getJSON(`${BASE_URL}/features-now`);
+        el("featuresBox").textContent = JSON.stringify(f.features, null, 2);
+      } catch { el("featuresBox").textContent = "—"; }
+    }
+
+    function renderRows(tbody, arr, closed=false) {
+      tbody.innerHTML = "";
+      if (!arr || !arr.length) {
+        tbody.innerHTML = `<tr><td colspan="${closed?6:6}" class="muted">Sin datos</td></tr>`;
+        return;
+      }
+      for (const s of arr) {
+        const tr = document.createElement("tr");
+        if (closed) {
+          tr.innerHTML = `
+            <td>${fmtTime(s.time_close || s.time_open)}</td>
+            <td class="right">${fmtNum(s.probability,3)}</td>
+            <td class="right">${fmtNum(s.entry_price,2)}</td>
+            <td class="right">${fmtNum(s.exit_price,2)}</td>
+            <td><span class="badge">${s.reason||"—"}</span></td>
+            <td class="right">${s.leverage||"—"}</td>
+          `;
+        } else {
+          tr.innerHTML = `
+            <td>${fmtTime(s.time_open)}</td>
+            <td class="right">${fmtNum(s.probability,3)}</td>
+            <td class="right">${fmtNum(s.entry_price,2)}</td>
+            <td class="right">${fmtNum(s.tp_price,2)}</td>
+            <td class="right">${fmtNum(s.sl_price,2)}</td>
+            <td class="right">${s.leverage||"—"}</td>
+          `;
+        }
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function refreshLists() {
+      try {
+        const open = await getJSON(`${BASE_URL}/signals-open`);
+        renderRows(el("openTbody"), open.items || [], false);
+      } catch {}
+      try {
+        const closed = await getJSON(`${BASE_URL}/signals-closed`);
+        renderRows(el("closedTbody"), closed.items || [], true);
+      } catch {}
+    }
+
+    async function askSignal() {
+      el("askResult").textContent = "Pidiendo señal…";
+      try {
+        const lev = Number(el("lev").value || 20);
+        const r = await getJSON(`${BASE_URL}/ask`, {
+          method:"POST",
+          headers:{ "Content-Type":"application/json" },
+          body: JSON.stringify({ leverage: lev })
+        });
+        el("askResult").textContent = JSON.stringify(r, null, 2);
+        // refrescar tablas
+        refreshLists();
+      } catch (e) {
+        el("askResult").textContent = "Error: "+ e.message;
+      }
+    }
+
+    // Eventos
+    el("btnAsk").addEventListener("click", askSignal);
+    el("btnRefresh").addEventListener("click", () => {
+      refreshHealth(); refreshFeatures(); refreshLists();
+    });
+
+    // Tick inicial + auto cada 30s
+    (async function boot(){
+      await refreshHealth();
+      await refreshFeatures();
+      await refreshLists();
+      setInterval(() => {
+        refreshHealth(); refreshLists();
+      }, 30000);
+    })();
+  </script>
+</body>
+</html>
