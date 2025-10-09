@@ -26,6 +26,13 @@
     .footer{margin-top:8px;color:var(--muted);font-size:12px}
     .split{display:grid;grid-template-columns:1fr 1fr;gap:16px}
     @media (max-width:900px){.g-3{grid-template-columns:1fr}.split{grid-template-columns:1fr}}
+
+    /* Toggle */
+    .toggle{display:inline-flex;align-items:center;gap:8px}
+    .toggle input{appearance:none;width:40px;height:22px;border-radius:999px;position:relative;outline:none;background:#182230;border:1px solid #263142;transition:.2s}
+    .toggle input:checked{background:#15311f;border-color:#245136}
+    .toggle input::after{content:"";position:absolute;width:18px;height:18px;border-radius:50%;background:#cbd5e1;top:1px;left:1px;transition:.2s}
+    .toggle input:checked::after{left:20px;background:#e6ffed}
   </style>
 </head>
 <body>
@@ -46,7 +53,24 @@
           <input id="lev" type="number" min="1" max="125" step="1" value="20" style="width:110px">
           <button id="btnAsk" class="primary">⚡ Pedir señal</button>
         </div>
+        <div class="row" style="margin-top:8px">
+          <label class="toggle">
+            <input id="enforceEvaluator" type="checkbox" checked>
+            <span class="small muted">Solo aprobar si pasa evaluador</span>
+          </label>
+          <label class="toggle">
+            <input id="soundApprove" type="checkbox">
+            <span class="small muted">Sonar cuando haya APPROVE</span>
+          </label>
+        </div>
         <div id="askResult" class="footer mono small muted" style="margin-top:10px">—</div>
+
+        <!-- Evaluación de la señal (dictamen) -->
+        <div id="evaluator" style="margin-top:12px">
+          <div id="eval-status" class="small" style="font-weight:700"></div>
+          <div id="eval-reason" class="small muted" style="margin-top:6px"></div>
+          <pre id="eval-details" class="mono small" style="white-space:pre-wrap;margin-top:8px;border:1px solid var(--line);padding:8px;border-radius:10px"></pre>
+        </div>
       </div>
 
       <div class="card">
@@ -128,7 +152,7 @@
         el("healthStatus").className = h.status === "ok" ? "ok" : "warn";
         el("lastPrice").textContent = fmtNum(h.price, 2);
         el("thr").textContent = h.threshold ?? "—";
-      } catch(e){ 
+      } catch(e){
         el("healthStatus").textContent = "error";
         el("healthStatus").className = "bad";
       }
@@ -183,6 +207,162 @@
       } catch {}
     }
 
+    // ========= VALIDADOR (Reglas duras + “esperar” + ajuste TP/SL) =========
+    const RULES = {
+      minRSIForCALL: 48,
+      maxRSIForPUT:  52,
+      requireEMA9Confirm: true,
+      respectEMA200: true,
+
+      tpMin: 0.008, tpMax: 0.013,   // 0.8%..1.3%
+      slMin: 0.015, slMax: 0.025,   // 1.5%..2.5%
+
+      rsiWaitBandLow: 45,
+      rsiWaitBandHigh: 55,
+      needCloseAboveEMA9: true
+    };
+
+    function buildModelPayload(resp){
+      const p = resp?.payload ?? resp ?? {};
+
+      const price = Number(p.price ?? p.entry_price ?? p.close ?? 0);
+      const ema9  = Number(p.ema9  ?? p.ema_9  ?? 0);
+      const ema20 = Number(p.ema20 ?? p.ema_20 ?? 0);
+      const ema50 = Number(p.ema50 ?? p.ema_50 ?? 0);
+      const ema200= Number(p.ema200?? p.ema_200?? 0);
+      const rsi14 = Number(p.rsi14 ?? p.rsi_14 ?? p.rsi ?? 0);
+      const prob  = Number(p.probability ?? p.prob ?? resp?.hf?.probability ?? 0);
+
+      let tp_pct = Number(p.tp_pct ?? p.tpPercent ?? 0);
+      let sl_pct = Number(p.sl_pct ?? p.slPercent ?? 0);
+      if ((!tp_pct || !sl_pct) && price > 0){
+        const tp_price = Number(p.tp_price ?? 0);
+        const sl_price = Number(p.sl_price ?? 0);
+        if (tp_price) tp_pct = (tp_price/price - 1);
+        if (sl_price) sl_pct = (1 - sl_price/price);
+      }
+
+      return {
+        signal: String(p.signal ?? "").toUpperCase(),
+        probability: prob,
+        price, tp_pct, sl_pct,
+        ema9, ema20, ema50, ema200, rsi14,
+        macd_hist: Number(p.macd_hist ?? 0)
+      };
+    }
+
+    function evaluateSignal(sig){
+      const checks = {
+        price_vs_ema200: sig.price > sig.ema200 ? "above" : "below",
+        ema9_vs_ema20:   sig.ema9  >= sig.ema20 ? "above" : "below",
+        rsi_zone: sig.rsi14 < 45 ? "<45" : (sig.rsi14 <= 50 ? "45-50" : ">50"),
+        macd_hist: (sig.macd_hist ?? 0) > 0 ? "pos" : ((sig.macd_hist ?? 0) < 0 ? "neg" : "flat"),
+      };
+
+      // 1) Filtros duros
+      if (RULES.respectEMA200){
+        if (sig.signal === "CALL" && !(sig.price > sig.ema200))
+          return decide("reject","low","CALL contra tendencia: precio bajo EMA200.", "mean_reversion", checks, sig);
+        if (sig.signal === "PUT"  && !(sig.price < sig.ema200))
+          return decide("reject","low","PUT contra tendencia: precio sobre EMA200.", "mean_reversion", checks, sig);
+      }
+
+      // 2) Momentum
+      if (sig.signal === "CALL" && sig.rsi14 < RULES.minRSIForCALL){
+        if (sig.rsi14 >= RULES.rsiWaitBandLow)
+          return decide("revise","low","RSI débil. Esperar cierre > EMA9 y RSI≥48.", "pullback", checks, sig);
+        return decide("reject","low","RSI<48: momentum insuficiente para CALL.", "pullback", checks, sig);
+      }
+      if (sig.signal === "PUT" && sig.rsi14 > RULES.maxRSIForPUT){
+        if (sig.rsi14 <= RULES.rsiWaitBandHigh)
+          return decide("revise","low","RSI fuerte. Esperar cierre < EMA9 y RSI≤52.", "pullback", checks, sig);
+        return decide("reject","low","RSI>52: momentum insuficiente para PUT.", "pullback", checks, sig);
+      }
+
+      // 3) Estructura corta
+      if (RULES.requireEMA9Confirm){
+        if (sig.signal === "CALL" && !(sig.ema9 >= sig.ema20))
+          return decide("revise","medium","Estructura corta aún no gira (EMA9<EMA20).", "pullback", checks, sig);
+        if (sig.signal === "PUT"  && !(sig.ema9 <= sig.ema20))
+          return decide("revise","medium","Estructura corta aún no gira (EMA9>EMA20).", "pullback", checks, sig);
+      }
+
+      // 4) Timing vs EMA9
+      if (RULES.needCloseAboveEMA9){
+        if (sig.signal === "CALL" && !(sig.price > sig.ema9))
+          return decide("revise","medium","Falta confirmación: cierre por encima de EMA9.", "pullback", checks, sig);
+        if (sig.signal === "PUT" && !(sig.price < sig.ema9))
+          return decide("revise","medium","Falta confirmación: cierre por debajo de EMA9.", "pullback", checks, sig);
+      }
+
+      // 5) Ajuste TP/SL
+      const adjusted = clampTpSl(sig.tp_pct, sig.sl_pct);
+      const type =
+        (sig.signal === "CALL" && sig.price > sig.ema50 && sig.rsi14 > 50) ||
+        (sig.signal === "PUT"  && sig.price < sig.ema50 && sig.rsi14 < 50)
+          ? "trend_follow" : "pullback";
+
+      const conf = sig.probability >= 0.85 ? "high"
+                  : (sig.probability >= 0.75 ? "medium" : "low");
+      const reason = type === "trend_follow"
+        ? "Estructura y momentum alineados."
+        : "Pullback válido con confirmaciones mínimas.";
+
+      return { decision:"approve", confidence:conf, reason, type,
+               tp_pct: adjusted.tp, sl_pct: adjusted.sl, checks };
+    }
+
+    function decide(decision, confidence, reason, type, checks, sig){
+      const adjusted = clampTpSl(sig.tp_pct, sig.sl_pct);
+      return { decision, confidence, reason, type,
+               tp_pct: adjusted.tp, sl_pct: adjusted.sl, checks };
+    }
+
+    function clampTpSl(tp, sl){
+      let tpAdj = Number(tp ?? RULES.tpMin);
+      let slAdj = Number(sl ?? RULES.slMax);
+      tpAdj = Math.min(Math.max(tpAdj, RULES.tpMin), RULES.tpMax);
+      slAdj = Math.min(Math.max(slAdj, RULES.slMin), RULES.slMax);
+      return { tp: Number(tpAdj.toFixed(4)), sl: Number(slAdj.toFixed(4)) };
+    }
+
+    function renderEvaluation(res){
+      const $s = el('eval-status');
+      const $r = el('eval-reason');
+      const $d = el('eval-details');
+
+      const color = res.decision === "approve" ? "var(--acc)"
+                  : res.decision === "revise"  ? "var(--warn)"
+                  : "var(--err)";
+      $s.style.color = color;
+      $s.textContent = `${res.decision.toUpperCase()} · confianza ${res.confidence}`;
+      $r.textContent = res.reason;
+
+      $d.textContent = JSON.stringify({
+        tp_pct: res.tp_pct, sl_pct: res.sl_pct, type: res.type, checks: res.checks
+      }, null, 2);
+    }
+
+    function validateAndRender(raw){
+      const payload = buildModelPayload(raw);
+      const verdict = evaluateSignal(payload);
+      renderEvaluation(verdict);
+
+      // Sonido opcional si APPROVE
+      if (el('soundApprove')?.checked && verdict.decision === 'approve') {
+        try {
+          const ctx = new (window.AudioContext||window.webkitAudioContext)();
+          const o = ctx.createOscillator(); const g = ctx.createGain();
+          o.type = 'sine'; o.frequency.value = 880; o.connect(g); g.connect(ctx.destination);
+          g.gain.setValueAtTime(0.0001, ctx.currentTime);
+          g.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.01);
+          o.start(); o.stop(ctx.currentTime + 0.15);
+        } catch {}
+      }
+      return verdict;
+    }
+    // ================== FIN VALIDADOR ==================
+
     async function askSignal() {
       el("askResult").textContent = "Pidiendo señal…";
       try {
@@ -192,11 +372,24 @@
           headers:{ "Content-Type":"application/json" },
           body: JSON.stringify({ leverage: lev })
         });
+
+        // Mostrar payload crudo
         el("askResult").textContent = JSON.stringify(r, null, 2);
+
+        // Evaluar coherencia técnica y pintar dictamen
+        const verdict = validateAndRender(r);
+
+        // Si el switch está activado y NO es approve, no continuar con automatizaciones
+        if (el('enforceEvaluator')?.checked && verdict.decision !== 'approve') {
+          // Aquí podrías evitar marcar como “aprobada” en tu UI/DB si tuvieras ese flujo
+          console.log('Orden bloqueada por evaluador:', verdict.decision);
+        }
+
         // refrescar tablas
         refreshLists();
       } catch (e) {
         el("askResult").textContent = "Error: "+ e.message;
+        renderEvaluation({decision:"reject",confidence:"low",reason:"No se pudo obtener la señal.",type:"-",tp_pct:null,sl_pct:null,checks:{}});
       }
     }
 
